@@ -90,9 +90,9 @@ static bool parseMouseLayout(const UInt8* d, UInt16 length, TpmLayout* out) {
                         else if (has_min)
                             usage = usage_min + k;
                         TpmField f = { offsets[report_id] + k * report_size, report_size };
-                        if (page == 9 && usage == 1) { out->button = f; out->report_id = report_id; }
-                        if (page == 1 && usage == 0x30) { out->x = f; out->report_id = report_id; }
-                        if (page == 1 && usage == 0x31) { out->y = f; out->report_id = report_id; }
+                        if (page == 9 && usage == 1) { out->button = f; out->report_id = static_cast<UInt8>(report_id); }
+                        if (page == 1 && usage == 0x30) { out->x = f; out->report_id = static_cast<UInt8>(report_id); }
+                        if (page == 1 && usage == 0x31) { out->y = f; out->report_id = static_cast<UInt8>(report_id); }
                     }
                 }
                 offsets[report_id] += report_size * report_count;
@@ -147,6 +147,7 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     void teardown();
 };
 
+#define super IOHIPointing
 OSDefineMetaClassAndStructors(VoodooI2CTouchpadMouse, IOHIPointing);
 
 bool VoodooI2CTouchpadMouse::sendCommand(UInt8 opcode) {
