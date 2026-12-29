@@ -19,6 +19,8 @@ static const UInt16 kMaxReportDesc = 4096;
 static const int kSlots = 5;
 static const UInt64 kExpireNs = 100ULL * 1000 * 1000;
 static const UInt64 kTapNs = 200ULL * 1000 * 1000;
+static const UInt32 kSamples = 64;
+static const UInt32 kSampleBytes = 24;
 
 struct TpmField {
     UInt32 offset;
@@ -203,6 +205,14 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     UInt8 report[kMaxInput] {};
     UInt8 previous[kMaxInput] {};
 
+    // diagnostics, shown by: ioreg -r -c VoodooI2CTouchpadMouse -l
+    UInt8 samples[kSamples * kSampleBytes] {};
+    UInt32 signatures[kSamples] {};
+    UInt32 sample_count {0};
+    UInt32 total_reports {0};
+    bool dirty {false};
+    UInt64 published {0};
+
     TpmContact contacts[kSlots] {};
     UInt64 touch_start {0};
     int most_fingers {0};
@@ -214,6 +224,9 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     bool setup();
     bool sendCommand(UInt8 opcode);
     bool enablePrecisionMode();
+    void readInputMode();
+    void recordSample(UInt16 length);
+    void publish(UInt64 now);
     void poll(IOTimerEventSource* sender);
     void handlePad(const UInt8* data, UInt32 size, UInt64 now);
     void handleMouse(const UInt8* data, UInt32 size);
@@ -258,7 +271,64 @@ bool VoodooI2CTouchpadMouse::enablePrecisionMode() {
     packet[n++] = layout.mode_id;
     packet[n + layout.mode.offset / 8] = 3;
     n += payload;
-    return nub->writeI2C(packet, n) == kIOReturnSuccess;
+    IOReturn result = nub->writeI2C(packet, n);
+    setProperty("TPMModeWrite", static_cast<UInt32>(result), 32);
+    setProperty("TPMModePacket", packet, n);
+    return result == kIOReturnSuccess;
+}
+
+// GET_REPORT(Feature, Input Mode): what the device says its mode is
+void VoodooI2CTouchpadMouse::readInputMode() {
+    if (!layout.mode.size)
+        return;
+    UInt8 packet[8] = {0};
+    UInt16 n = 0;
+    packet[n++] = command_register & 0xFF;
+    packet[n++] = command_register >> 8;
+    packet[n++] = static_cast<UInt8>(0x30 | (layout.mode_id < 15 ? layout.mode_id : 15));
+    packet[n++] = 0x02;
+    if (layout.mode_id >= 15)
+        packet[n++] = layout.mode_id;
+    packet[n++] = data_register & 0xFF;
+    packet[n++] = data_register >> 8;
+    UInt8 answer[8] = {0};
+    IOReturn result = nub->writeReadI2C(packet, n, answer, sizeof(answer));
+    setProperty("TPMModeReadResult", static_cast<UInt32>(result), 32);
+    setProperty("TPMModeReadBack", answer, sizeof(answer));
+}
+
+// Keep the first report of every distinct kind, so clicks and second fingers are not overwritten
+void VoodooI2CTouchpadMouse::recordSample(UInt16 length) {
+    total_reports++;
+    dirty = true;
+    UInt32 signature = static_cast<UInt32>(report[2]) << 24;
+    if (report[2] == layout.pad_id && precision) {
+        const UInt8* data = report + 3;
+        UInt32 size = length - 3;
+        signature |= (readField(data, size, layout.finger[0].tip, false) & 1) |
+                     ((readField(data, size, layout.finger[0].id, false) & 0xF) << 1) |
+                     ((readField(data, size, layout.count, false) & 0xF) << 5) |
+                     ((readField(data, size, layout.pad_button, false) & 1) << 9);
+    } else {
+        signature |= report[3] | (static_cast<UInt32>(length) << 8);
+    }
+    for (UInt32 i = 0; i < sample_count; i++)
+        if (signatures[i] == signature)
+            return;
+    if (sample_count >= kSamples)
+        return;
+    signatures[sample_count] = signature;
+    memcpy(samples + sample_count * kSampleBytes, report, length < kSampleBytes ? length : kSampleBytes);
+    sample_count++;
+}
+
+void VoodooI2CTouchpadMouse::publish(UInt64 now) {
+    if (!dirty || now - published < 500ULL * 1000 * 1000)
+        return;
+    dirty = false;
+    published = now;
+    setProperty("TPMReportCount", total_reports, 32);
+    setProperty("TPMSamples", samples, sample_count * kSampleBytes);
 }
 
 bool VoodooI2CTouchpadMouse::setup() {
@@ -304,6 +374,7 @@ bool VoodooI2CTouchpadMouse::setup() {
     reg[1] = report_desc_register >> 8;
     bool parsed = nub->writeReadI2C(reg, sizeof(reg), report_desc, report_desc_length) == kIOReturnSuccess &&
                   parseLayout(report_desc, report_desc_length, &layout);
+    setProperty("TPMReportDescriptor", report_desc, report_desc_length);
     IOFree(report_desc, report_desc_length);
     if (!parsed) {
         TPM_LOG("could not parse the report descriptor");
@@ -331,7 +402,19 @@ bool VoodooI2CTouchpadMouse::setup() {
     bool force_mouse = PE_parse_boot_argn("-vtpm-mouse", &value, sizeof(value));
     if (!force_mouse && layout.fingers && f->tip.size && f->x.size && f->y.size && f->x.max > 0 && f->y.max > 0)
         precision = enablePrecisionMode();
+    IOSleep(20);
+    readInputMode();
     TPM_LOG("%s mode", precision ? "precision touchpad" : "mouse");
+    setProperty("TPMVersion", "3");
+    setProperty("TPMMode", precision ? "precision" : "mouse");
+    char summary[256] = {0};
+    snprintf(summary, sizeof(summary),
+             "mouse %u; pad %u slots %d tip @%u/%u id @%u/%u x @%u/%u max %d y @%u/%u max %d count @%u/%u button @%u/%u; mode %u @%u/%u bits %u",
+             layout.mouse_id, layout.pad_id, layout.fingers, f->tip.offset, f->tip.size, f->id.offset, f->id.size,
+             f->x.offset, f->x.size, f->x.max, f->y.offset, f->y.size, f->y.max, layout.count.offset,
+             layout.count.size, layout.pad_button.offset, layout.pad_button.size, layout.mode_id,
+             layout.mode.offset, layout.mode.size, layout.mode_report_bits);
+    setProperty("TPMLayout", summary);
 
     return precision || (layout.mouse_x.size && layout.mouse_y.size);
 }
@@ -540,6 +623,7 @@ void VoodooI2CTouchpadMouse::poll(IOTimerEventSource* sender) {
             }
         }
 
+        recordSample(length);
         clock_get_uptime(&ticks);
         absolutetime_to_nanoseconds(ticks, &now);
         next = kBusyMs;
@@ -573,6 +657,8 @@ void VoodooI2CTouchpadMouse::poll(IOTimerEventSource* sender) {
         }
         finishTouch(last_seen);
     }
+
+    publish(now);
 
     sender->setTimeoutMS(next);
 }
