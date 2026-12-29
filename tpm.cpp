@@ -21,6 +21,8 @@ static const UInt64 kExpireNs = 100ULL * 1000 * 1000;
 static const UInt64 kTapNs = 200ULL * 1000 * 1000;
 static const UInt32 kSamples = 64;
 static const UInt32 kSampleBytes = 24;
+static const UInt64 kReleaseNs = 40ULL * 1000 * 1000;
+static const UInt32 kLogEntries = 96;
 
 struct TpmField {
     UInt32 offset;
@@ -211,6 +213,10 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     UInt32 sample_count {0};
     UInt32 total_reports {0};
     UInt32 button_events {0};
+    UInt64 release_since {0};
+    // one line per button change: ms, source (1 pad, 2 tap, 3 expired, 4 debounce), buttons, fingers, button byte
+    struct { UInt32 ms; UInt8 source, buttons, fingers, raw; } button_log[kLogEntries] {};
+    UInt32 log_count {0};
     bool dirty {false};
     UInt64 published {0};
 
@@ -228,6 +234,7 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     void readInputMode();
     void recordSample(UInt16 length);
     void publish(UInt64 now);
+    void noteButton(UInt8 source, UInt32 buttons, UInt8 raw);
     void poll(IOTimerEventSource* sender);
     void handlePad(const UInt8* data, UInt32 size, UInt64 now);
     void handleMouse(const UInt8* data, UInt32 size);
@@ -323,6 +330,19 @@ void VoodooI2CTouchpadMouse::recordSample(UInt16 length) {
     sample_count++;
 }
 
+void VoodooI2CTouchpadMouse::noteButton(UInt8 source, UInt32 buttons, UInt8 raw) {
+    uint64_t ticks, now;
+    clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks, &now);
+    auto* e = &button_log[log_count++ % kLogEntries];
+    e->ms = static_cast<UInt32>(now / 1000000);
+    e->source = source;
+    e->buttons = static_cast<UInt8>(buttons);
+    e->fingers = static_cast<UInt8>(activeContacts());
+    e->raw = raw;
+    dirty = true;
+}
+
 void VoodooI2CTouchpadMouse::publish(UInt64 now) {
     if (!dirty || now - published < 500ULL * 1000 * 1000)
         return;
@@ -330,6 +350,8 @@ void VoodooI2CTouchpadMouse::publish(UInt64 now) {
     published = now;
     setProperty("TPMReportCount", total_reports, 32);
     setProperty("TPMButtonEvents", button_events, 32);
+    setProperty("TPMButtonLog", button_log, (log_count < kLogEntries ? log_count : kLogEntries) * sizeof(button_log[0]));
+    setProperty("TPMButtonLogCount", log_count, 32);
     setProperty("TPMSamples", samples, sample_count * kSampleBytes);
 }
 
@@ -407,7 +429,7 @@ bool VoodooI2CTouchpadMouse::setup() {
     IOSleep(20);
     readInputMode();
     TPM_LOG("%s mode", precision ? "precision touchpad" : "mouse");
-    setProperty("TPMVersion", "4");
+    setProperty("TPMVersion", "5");
     setProperty("TPMMode", precision ? "precision" : "mouse");
     char summary[256] = {0};
     snprintf(summary, sizeof(summary),
@@ -472,6 +494,7 @@ int VoodooI2CTouchpadMouse::activeContacts() {
 // All fingers are up: a short touch that did not move is a tap
 void VoodooI2CTouchpadMouse::finishTouch(UInt64 end) {
     if (most_fingers && !moved && !clicked && !held && end - touch_start < kTapNs) {
+        noteButton(2, most_fingers >= 2 ? 2 : 1, 0);
         emit(0, 0, most_fingers >= 2 ? 2 : 1);
         IOSleep(10);
         emit(0, 0, 0);
@@ -543,7 +566,12 @@ void VoodooI2CTouchpadMouse::handlePad(const UInt8* data, UInt32 size, UInt64 no
         most_fingers = n;
 
     UInt32 buttons = held;
-    bool pressed = layout.pad_button.size && readField(data, size, layout.pad_button, false);
+    bool raw = layout.pad_button.size && readField(data, size, layout.pad_button, false);
+    if (raw || !held)
+        release_since = 0;
+    else if (!release_since)
+        release_since = now;
+    bool pressed = raw || (held && n && now - release_since < kReleaseNs);
     if (pressed && !held) {
         buttons = n >= 2 ? 2 : 1;
         clicked = true;
@@ -576,6 +604,8 @@ void VoodooI2CTouchpadMouse::handlePad(const UInt8* data, UInt32 size, UInt64 no
         }
     }
 
+    if (buttons != held)
+        noteButton(1, buttons, raw);
     if (dx || dy || buttons != held) {
         held = buttons;
         emit(dx, dy, held);
@@ -661,10 +691,19 @@ void VoodooI2CTouchpadMouse::poll(IOTimerEventSource* sender) {
     }
     if (dropped && !activeContacts()) {
         if (held) {
+            noteButton(3, 0, 0);
             held = 0;
             emit(0, 0, 0);
         }
         finishTouch(last_seen);
+    }
+
+    // no newer report arrived to end a release
+    if (held && release_since && now - release_since >= kReleaseNs) {
+        noteButton(4, 0, 0);
+        held = 0;
+        release_since = 0;
+        emit(0, 0, 0);
     }
 
     publish(now);
