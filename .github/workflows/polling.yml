@@ -1,0 +1,54 @@
+name: polling-build
+
+on:
+  push:
+    branches: [polling-build]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout the reviewed commit
+        uses: actions/checkout@v4
+        with:
+          ref: 795ee608f6cef33ff168f14b0f81b7961a18ef61
+
+      - name: Fetch VoodooGPIO (pinned submodule)
+        run: git submodule update --init Dependencies/VoodooGPIO
+
+      - name: Checkout MacKernelSDK (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          path: MacKernelSDK
+
+      - name: Fetch VoodooInput 1.1.6
+        run: |
+          set -euo pipefail
+          for c in DEBUG:Debug RELEASE:Release; do
+            z="VoodooInput-1.1.6-${c%:*}.zip"
+            curl -fsSLO "https://github.com/acidanthera/VoodooInput/releases/download/1.1.6/$z"
+            shasum -a 256 "$z"
+            mkdir -p "Dependencies/VoodooInput/${c#*:}"
+            unzip -q "$z" -d "Dependencies/VoodooInput/${c#*:}"
+          done
+
+      - name: Build Release
+        run: |
+          xcodebuild -workspace VoodooI2C.xcworkspace -scheme VoodooI2C \
+            -derivedDataPath build -jobs 1 -configuration Release CODE_SIGNING_ALLOWED=NO
+
+      - name: Checksums
+        run: |
+          shasum -a 256 build/Build/Products/Release/*.zip \
+            build/Build/Products/Release/VoodooI2C.kext/Contents/MacOS/VoodooI2C
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VoodooI2C-polling
+          path: build/Build/Products/Release/*.zip
+          if-no-files-found: error
