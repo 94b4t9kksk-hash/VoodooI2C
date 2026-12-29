@@ -210,6 +210,7 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     UInt32 signatures[kSamples] {};
     UInt32 sample_count {0};
     UInt32 total_reports {0};
+    UInt32 button_events {0};
     bool dirty {false};
     UInt64 published {0};
 
@@ -252,7 +253,7 @@ bool VoodooI2CTouchpadMouse::sendCommand(UInt8 opcode) {
 // SET_REPORT(Feature, Input Mode = 3): the Windows precision touchpad switch
 bool VoodooI2CTouchpadMouse::enablePrecisionMode() {
     UInt32 payload = (layout.mode_report_bits + 7) / 8;
-    if (!layout.mode.size || layout.mode.size > 8 || layout.mode.offset % 8 || !payload || payload > 16)
+    if (!layout.mode.size || layout.mode.size > 16 || layout.mode.offset % 8 || !payload || payload > 16)
         return false;
 
     UInt8 packet[32] = {0};
@@ -328,6 +329,7 @@ void VoodooI2CTouchpadMouse::publish(UInt64 now) {
     dirty = false;
     published = now;
     setProperty("TPMReportCount", total_reports, 32);
+    setProperty("TPMButtonEvents", button_events, 32);
     setProperty("TPMSamples", samples, sample_count * kSampleBytes);
 }
 
@@ -405,7 +407,7 @@ bool VoodooI2CTouchpadMouse::setup() {
     IOSleep(20);
     readInputMode();
     TPM_LOG("%s mode", precision ? "precision touchpad" : "mouse");
-    setProperty("TPMVersion", "3");
+    setProperty("TPMVersion", "4");
     setProperty("TPMMode", precision ? "precision" : "mouse");
     char summary[256] = {0};
     snprintf(summary, sizeof(summary),
@@ -453,6 +455,10 @@ bool VoodooI2CTouchpadMouse::start(IOService* provider) {
 void VoodooI2CTouchpadMouse::emit(int dx, int dy, UInt32 buttons) {
     uint64_t now;
     clock_get_uptime(&now);
+    if (buttons) {
+        button_events++;
+        dirty = true;
+    }
     dispatchRelativePointerEvent(dx, dy, buttons, *reinterpret_cast<AbsoluteTime*>(&now));
 }
 
@@ -467,6 +473,7 @@ int VoodooI2CTouchpadMouse::activeContacts() {
 void VoodooI2CTouchpadMouse::finishTouch(UInt64 end) {
     if (most_fingers && !moved && !clicked && !held && end - touch_start < kTapNs) {
         emit(0, 0, most_fingers >= 2 ? 2 : 1);
+        IOSleep(10);
         emit(0, 0, 0);
     }
     most_fingers = 0;
@@ -581,7 +588,9 @@ void VoodooI2CTouchpadMouse::handlePad(const UInt8* data, UInt32 size, UInt64 no
 void VoodooI2CTouchpadMouse::handleMouse(const UInt8* data, UInt32 size) {
     SInt32 dx = readField(data, size, layout.mouse_x, true);
     SInt32 dy = readField(data, size, layout.mouse_y, true);
-    UInt32 buttons = readField(data, size, layout.mouse_button, false) & 1;
+    TpmField both = layout.mouse_button;
+    both.size = 2;  // bit 0 left, bit 1 right
+    UInt32 buttons = readField(data, size, both, false);
     if (dx || dy || buttons != held) {
         held = buttons;
         emit(dx, dy, held);
