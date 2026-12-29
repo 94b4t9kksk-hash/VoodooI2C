@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key><string>en</string>
+	<key>CFBundleExecutable</key><string>VoodooI2CTouchpadMouse</string>
+	<key>CFBundleIdentifier</key><string>local.VoodooI2CTouchpadMouse</string>
+	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+	<key>CFBundleName</key><string>VoodooI2CTouchpadMouse</string>
+	<key>CFBundlePackageType</key><string>KEXT</string>
+	<key>CFBundleShortVersionString</key><string>1.0.0</string>
+	<key>CFBundleVersion</key><string>1.0.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>VoodooI2CTouchpadMouse</key>
+		<dict>
+			<key>CFBundleIdentifier</key><string>local.VoodooI2CTouchpadMouse</string>
+			<key>IOClass</key><string>VoodooI2CTouchpadMouse</string>
+			<key>IOProviderClass</key><string>VoodooI2CDeviceNub</string>
+			<key>IOPropertyMatch</key>
+			<dict><key>compatible</key><string>PNP0C50</string></dict>
+			<key>IOProbeScore</key><integer>200</integer>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.alexandred.VoodooI2C</key><string>2.0</string>
+		<key>com.apple.iokit.IOACPIFamily</key><string>1.4</string>
+		<key>com.apple.iokit.IOHIDFamily</key><string>2.0</string>
+		<key>com.apple.iokit.IOPCIFamily</key><string>2.9</string>
+		<key>com.apple.kpi.bsd</key><string>8.0</string>
+		<key>com.apple.kpi.iokit</key><string>14</string>
+		<key>com.apple.kpi.libkern</key><string>14</string>
+		<key>com.apple.kpi.mach</key><string>14</string>
+	</dict>
+	<key>OSBundleRequired</key><string>Root</string>
+</dict>
+</plist>

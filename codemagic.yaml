@@ -10,6 +10,8 @@ workflows:
         script: |
           set -euo pipefail
           cp force-polling.patch /tmp/force-polling.patch
+          mkdir -p /tmp/tpm
+          cp tpm.cpp tpm-kmod.c tpm-Info.plist tpm-build.sh /tmp/tpm/
           git fetch origin 795ee608f6cef33ff168f14b0f81b7961a18ef61
           git checkout --detach 795ee608f6cef33ff168f14b0f81b7961a18ef61
           git apply --verbose /tmp/force-polling.patch
@@ -27,5 +29,6 @@ workflows:
             -derivedDataPath build -jobs 1 -configuration Release CODE_SIGNING_ALLOWED=NO MACOSX_DEPLOYMENT_TARGET=12.0
           shasum -a 256 build/Build/Products/Release/*.zip \
             build/Build/Products/Release/VoodooI2C.kext/Contents/MacOS/VoodooI2C
+          bash /tmp/tpm/tpm-build.sh
     artifacts:
       - build/Build/Products/Release/*.zip
