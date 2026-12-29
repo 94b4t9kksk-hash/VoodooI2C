@@ -27,3 +27,4 @@ workflows:
             build/Build/Products/Release/VoodooI2C.kext/Contents/MacOS/VoodooI2C
     artifacts:
       - build/Build/Products/Release/*.zip
+ MACOSX_DEPLOYMENT_TARGET=12.0
