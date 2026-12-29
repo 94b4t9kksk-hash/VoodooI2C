@@ -21,6 +21,7 @@ static const UInt64 kExpireNs = 100ULL * 1000 * 1000;
 static const UInt64 kTapNs = 200ULL * 1000 * 1000;
 static const UInt32 kSamples = 64;
 static const UInt32 kSampleBytes = 24;
+static const UInt64 kTwoFingerTapNs = 300ULL * 1000 * 1000;
 static const UInt64 kReleaseNs = 40ULL * 1000 * 1000;
 static const UInt32 kLogEntries = 96;
 
@@ -217,6 +218,7 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     // one line per button change: ms, source (1 pad, 2 tap, 3 expired, 4 debounce), buttons, fingers, button byte
     struct { UInt32 ms; UInt8 source, buttons, fingers, raw; } button_log[kLogEntries] {};
     UInt32 log_count {0};
+    UInt32 two_finger_frames {0};  // reports whose contact count was 2 or more
     bool dirty {false};
     UInt64 published {0};
 
@@ -235,6 +237,7 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     void recordSample(UInt16 length);
     void publish(UInt64 now);
     void noteButton(UInt8 source, UInt32 buttons, UInt8 raw);
+    bool inRightCorner();
     void poll(IOTimerEventSource* sender);
     void handlePad(const UInt8* data, UInt32 size, UInt64 now);
     void handleMouse(const UInt8* data, UInt32 size);
@@ -352,6 +355,7 @@ void VoodooI2CTouchpadMouse::publish(UInt64 now) {
     setProperty("TPMButtonEvents", button_events, 32);
     setProperty("TPMButtonLog", button_log, (log_count < kLogEntries ? log_count : kLogEntries) * sizeof(button_log[0]));
     setProperty("TPMButtonLogCount", log_count, 32);
+    setProperty("TPMTwoFingerFrames", two_finger_frames, 32);
     setProperty("TPMSamples", samples, sample_count * kSampleBytes);
 }
 
@@ -429,7 +433,7 @@ bool VoodooI2CTouchpadMouse::setup() {
     IOSleep(20);
     readInputMode();
     TPM_LOG("%s mode", precision ? "precision touchpad" : "mouse");
-    setProperty("TPMVersion", "5");
+    setProperty("TPMVersion", "6");
     setProperty("TPMMode", precision ? "precision" : "mouse");
     char summary[256] = {0};
     snprintf(summary, sizeof(summary),
@@ -491,9 +495,17 @@ int VoodooI2CTouchpadMouse::activeContacts() {
     return n;
 }
 
+// Pressing with one finger in the bottom right corner is a right click
+bool VoodooI2CTouchpadMouse::inRightCorner() {
+    for (int i = 0; i < kSlots; i++)
+        if (contacts[i].active)
+            return contacts[i].x > layout.finger[0].x.max * 6 / 10 && contacts[i].y > layout.finger[0].y.max * 7 / 10;
+    return false;
+}
+
 // All fingers are up: a short touch that did not move is a tap
 void VoodooI2CTouchpadMouse::finishTouch(UInt64 end) {
-    if (most_fingers && !moved && !clicked && !held && end - touch_start < kTapNs) {
+    if (most_fingers && !moved && !clicked && !held && end - touch_start < (most_fingers >= 2 ? kTwoFingerTapNs : kTapNs)) {
         noteButton(2, most_fingers >= 2 ? 2 : 1, 0);
         emit(0, 0, most_fingers >= 2 ? 2 : 1);
         IOSleep(10);
@@ -564,6 +576,14 @@ void VoodooI2CTouchpadMouse::handlePad(const UInt8* data, UInt32 size, UInt64 no
         touch_start = now;
     if (n > most_fingers)
         most_fingers = n;
+    // the first report of a frame says how many fingers it has, even if the next one is missed
+    int reported = layout.count.size ? static_cast<int>(readField(data, size, layout.count, false)) : 0;
+    if (reported >= 2) {
+        two_finger_frames++;
+        dirty = true;
+        if (n && reported > most_fingers)
+            most_fingers = reported;
+    }
 
     UInt32 buttons = held;
     bool raw = layout.pad_button.size && readField(data, size, layout.pad_button, false);
@@ -573,7 +593,7 @@ void VoodooI2CTouchpadMouse::handlePad(const UInt8* data, UInt32 size, UInt64 no
         release_since = now;
     bool pressed = raw || (held && n && now - release_since < kReleaseNs);
     if (pressed && !held) {
-        buttons = n >= 2 ? 2 : 1;
+        buttons = (n >= 2 || reported >= 2 || (n == 1 && inRightCorner())) ? 2 : 1;
         clicked = true;
     } else if (!pressed) {
         buttons = 0;
