@@ -1,0 +1,29 @@
+workflows:
+  polling-build:
+    name: polling-build
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build reviewed commit
+        script: |
+          set -euo pipefail
+          git fetch origin 795ee608f6cef33ff168f14b0f81b7961a18ef61
+          git checkout --detach 795ee608f6cef33ff168f14b0f81b7961a18ef61
+          git submodule update --init Dependencies/VoodooGPIO
+          git clone https://github.com/acidanthera/MacKernelSDK.git
+          git -C MacKernelSDK checkout --detach 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          for c in DEBUG:Debug RELEASE:Release; do
+            z="VoodooInput-1.1.6-${c%:*}.zip"
+            curl -fsSLO "https://github.com/acidanthera/VoodooInput/releases/download/1.1.6/$z"
+            shasum -a 256 "$z"
+            mkdir -p "Dependencies/VoodooInput/${c#*:}"
+            unzip -q "$z" -d "Dependencies/VoodooInput/${c#*:}"
+          done
+          xcodebuild -workspace VoodooI2C.xcworkspace -scheme VoodooI2C \
+            -derivedDataPath build -jobs 1 -configuration Release CODE_SIGNING_ALLOWED=NO
+          shasum -a 256 build/Build/Products/Release/*.zip \
+            build/Build/Products/Release/VoodooI2C.kext/Contents/MacOS/VoodooI2C
+    artifacts:
+      - build/Build/Products/Release/*.zip
