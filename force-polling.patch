@@ -1,0 +1,94 @@
+diff --git a/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.cpp b/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.cpp
+index 321d7ea..42598a3 100644
+--- a/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.cpp
++++ b/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.cpp
+@@ -70,6 +70,9 @@ bool VoodooI2CDeviceNub::attach(IOService* provider, IOService* child) {
+ }
+ 
+ IOReturn VoodooI2CDeviceNub::disableInterrupt(int source) {
++    if (interrupts_blocked)
++        return kIOReturnUnsupported;
++
+     if (has_gpio_interrupts) {
+         return gpio_controller->disableInterrupt(gpio_pin);
+     } else {
+@@ -78,6 +81,9 @@ IOReturn VoodooI2CDeviceNub::disableInterrupt(int source) {
+ }
+ 
+ IOReturn VoodooI2CDeviceNub::enableInterrupt(int source) {
++    if (interrupts_blocked)
++        return kIOReturnUnsupported;
++
+     if (has_gpio_interrupts) {
+         return gpio_controller->enableInterrupt(gpio_pin);
+     } else {
+@@ -225,10 +231,6 @@ IOReturn VoodooI2CDeviceNub::getDeviceResources() {
+ 
+     setProperty("sclHz", resource_parser.i2c_info.bus_speed, 32);
+ 
+-    // There is actually no way to avoid APIC interrupt if it is valid
+-    if (validateAPICInterrupt() == kIOReturnSuccess)
+-        return kIOReturnSuccess;
+-
+     IOPCIDevice *pci_device { nullptr };
+ 
+     pci_device = controller->nub->controller->physical_device.pci_device;
+@@ -237,10 +239,15 @@ IOReturn VoodooI2CDeviceNub::getDeviceResources() {
+     force_polling = force_polling || ((pci_device != nullptr) && (pci_device->getProperty("force-polling") != nullptr));
+ 
+     if (force_polling) {
+-        IOLog("%s::%s Forced polling mode, skipping GPIO interrupts\n", getName(), acpi_device->getName());
++        // Also refuse APIC interrupts, so satellites fall back to polling
++        interrupts_blocked = true;
++        IOLog("%s::%s Forced polling mode, blocking APIC and GPIO interrupts\n", getName(), acpi_device->getName());
+         return kIOReturnSuccess;
+     }
+ 
++    if (validateAPICInterrupt() == kIOReturnSuccess)
++        return kIOReturnSuccess;
++
+     if (resource_parser.found_gpio_interrupts) {
+         IOLog("%s::%s Found valid GPIO interrupts\n", getName(), acpi_device->getName());
+ 
+@@ -282,6 +289,9 @@ VoodooGPIO* VoodooI2CDeviceNub::getGPIOController() {
+ }
+ 
+ IOReturn VoodooI2CDeviceNub::getInterruptType(int source, int* interrupt_type) {
++    if (interrupts_blocked)
++        return kIOReturnUnsupported;
++
+     if (has_gpio_interrupts) {
+         return gpio_controller->getInterruptType(gpio_pin, interrupt_type);
+     } else {
+@@ -315,6 +325,9 @@ IOReturn VoodooI2CDeviceNub::readI2CGated(UInt8* values, UInt16* length) {
+ }
+ 
+ IOReturn VoodooI2CDeviceNub::registerInterrupt(int source, OSObject *target, IOInterruptAction handler, void *refcon) {
++    if (interrupts_blocked)
++        return kIOReturnUnsupported;
++
+     if (has_gpio_interrupts) {
+         gpio_controller->setInterruptTypeForPin(gpio_pin, gpio_irq);
+         return gpio_controller->registerInterrupt(gpio_pin, target, handler, refcon);
+@@ -369,6 +382,9 @@ void VoodooI2CDeviceNub::stop(IOService* provider) {
+ }
+ 
+ IOReturn VoodooI2CDeviceNub::unregisterInterrupt(int source) {
++    if (interrupts_blocked)
++        return kIOReturnUnsupported;
++
+     if (has_gpio_interrupts) {
+         return gpio_controller->unregisterInterrupt(gpio_pin);
+     } else {
+diff --git a/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp b/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp
+index aeae0f5..b2ab971 100644
+--- a/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp
++++ b/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp
+@@ -204,6 +204,7 @@ class EXPORT VoodooI2CDeviceNub : public IOService {
+     UInt8 i2c_address;
+     bool has_apic_interrupts {false};
+     bool has_gpio_interrupts {false};
++    bool interrupts_blocked {false};
+     bool use_10bit_addressing {false};
+     IOWorkLoop* work_loop = nullptr;
+ 

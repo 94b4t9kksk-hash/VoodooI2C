@@ -9,8 +9,10 @@ workflows:
       - name: Build reviewed commit
         script: |
           set -euo pipefail
+          cp force-polling.patch /tmp/force-polling.patch
           git fetch origin 795ee608f6cef33ff168f14b0f81b7961a18ef61
           git checkout --detach 795ee608f6cef33ff168f14b0f81b7961a18ef61
+          git apply --verbose /tmp/force-polling.patch
           git submodule update --init Dependencies/VoodooGPIO
           git clone https://github.com/acidanthera/MacKernelSDK.git
           git -C MacKernelSDK checkout --detach 3f750085caa17ec3a7880f11c11bf4f48cd6a164
