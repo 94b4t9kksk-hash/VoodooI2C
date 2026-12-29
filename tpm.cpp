@@ -1,6 +1,6 @@
-// VoodooI2CTouchpadMouse: minimal polled HID-over-I2C touchpad driver (move and click only).
-// Leaves the touchpad in its default mouse mode: no multitouch, no interrupts, no VoodooInput.
-// Boot-arg -vtpm-off disables it.
+// VoodooI2CTouchpadMouse v2: minimal polled HID-over-I2C touchpad driver.
+// Precision-touchpad mode: move, physical click, tap, two-finger tap/click (right), two-finger scroll.
+// No interrupts and no VoodooInput. Boot-args: -vtpm-off disables, -vtpm-mouse forces plain mouse mode.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
@@ -11,33 +11,62 @@
 
 #define TPM_LOG(fmt, ...) IOLog("VoodooI2CTouchpadMouse: " fmt "\n", ##__VA_ARGS__)
 
-static const UInt32 kPollMs = 10;
+static const UInt32 kBusyMs = 5;
+static const UInt32 kIdleMs = 10;
 static const UInt32 kMaxReadErrors = 5;
 static const UInt16 kMaxInput = 256;
 static const UInt16 kMaxReportDesc = 4096;
+static const int kSlots = 5;
+static const UInt64 kExpireNs = 100ULL * 1000 * 1000;
+static const UInt64 kTapNs = 200ULL * 1000 * 1000;
 
 struct TpmField {
     UInt32 offset;
     UInt32 size;
+    SInt32 max;
+};
+
+struct TpmFinger {
+    TpmField tip, id, x, y;
 };
 
 struct TpmLayout {
-    UInt8 report_id;
-    TpmField button, x, y;
+    UInt8 mouse_id;
+    TpmField mouse_button, mouse_x, mouse_y;
+    UInt8 pad_id;
+    TpmField pad_button, count;
+    int fingers;
+    TpmFinger finger[kSlots];
+    UInt8 mode_id;
+    TpmField mode;
+    UInt32 mode_report_bits;
+};
+
+struct TpmContact {
+    bool active;
+    UInt32 id;
+    SInt32 x, y, start_x, start_y;
+    UInt64 seen;
 };
 
 static UInt16 le16(const UInt8* p) {
     return static_cast<UInt16>(p[0] | (p[1] << 8));
 }
 
-// Find the input report of the Mouse application collection
-static bool parseMouseLayout(const UInt8* d, UInt16 length, TpmLayout* out) {
-    UInt32 offsets[256] = {0};
+static SInt32 iabs(SInt32 v) {
+    return v < 0 ? -v : v;
+}
+
+static bool parseLayout(const UInt8* d, UInt16 length, TpmLayout* out) {
+    UInt32 input_bits[256] = {0};
+    UInt32 feature_bits[256] = {0};
     UInt32 page = 0, report_size = 0, report_count = 0, report_id = 0;
+    SInt32 logical_max = 0;
     UInt32 usages[16];
     UInt32 usage_count = 0, usage_min = 0;
     bool has_min = false;
-    int depth = 0, mouse_depth = 0;
+    int depth = 0, app_depth = 0, finger_depth = 0, slot = -1;
+    UInt32 app = 0;
 
     bzero(out, sizeof(*out));
 
@@ -64,6 +93,7 @@ static bool parseMouseLayout(const UInt8* d, UInt16 length, TpmLayout* out) {
 
         if (type == 1) {
             if (tag == 0) page = value;
+            else if (tag == 2) logical_max = static_cast<SInt32>(value);
             else if (tag == 7) report_size = value;
             else if (tag == 8) report_id = value & 0xFF;
             else if (tag == 9) report_count = value;
@@ -71,38 +101,67 @@ static bool parseMouseLayout(const UInt8* d, UInt16 length, TpmLayout* out) {
             if (tag == 0 && usage_count < 16) usages[usage_count++] = value;
             else if (tag == 1) { usage_min = value; has_min = true; }
         } else if (type == 0) {
+            UInt32 last = usage_count ? usages[usage_count - 1] : 0;
             if (tag == 10) {
                 depth++;
-                if (value == 1 && page == 1 && usage_count && usages[usage_count - 1] == 2)
-                    mouse_depth = depth;
+                if (value == 1) {
+                    app = (page << 16) | last;
+                    app_depth = depth;
+                } else if (value == 2 && app == 0x000D0005 && page == 0x0D && last == 0x22 && out->fingers < kSlots) {
+                    slot = out->fingers++;
+                    finger_depth = depth;
+                }
             } else if (tag == 12) {
-                if (depth == mouse_depth)
-                    mouse_depth = 0;
+                if (depth == finger_depth) {
+                    finger_depth = 0;
+                    slot = -1;
+                }
+                if (depth == app_depth) {
+                    app_depth = 0;
+                    app = 0;
+                }
                 depth--;
-            } else if (tag == 8) {
-                if (report_size > 32 || report_count > 1024)
+            } else if (tag == 8 || tag == 11) {
+                if (report_size > 32 || report_count > 2048)
                     return false;
-                if (mouse_depth && !(value & 1) && (!out->x.size || out->report_id == report_id)) {
-                    for (UInt32 k = 0; k < report_count; k++) {
-                        UInt32 usage = 0;
-                        if (usage_count)
-                            usage = usages[k < usage_count ? k : usage_count - 1];
-                        else if (has_min)
-                            usage = usage_min + k;
-                        TpmField f = { offsets[report_id] + k * report_size, report_size };
-                        if (page == 9 && usage == 1) { out->button = f; out->report_id = static_cast<UInt8>(report_id); }
-                        if (page == 1 && usage == 0x30) { out->x = f; out->report_id = static_cast<UInt8>(report_id); }
-                        if (page == 1 && usage == 0x31) { out->y = f; out->report_id = static_cast<UInt8>(report_id); }
+                UInt32* bits = tag == 8 ? input_bits : feature_bits;
+                for (UInt32 k = 0; !(value & 1) && k < report_count && k < 32; k++) {
+                    UInt32 usage = 0;
+                    if (usage_count)
+                        usage = usages[k < usage_count ? k : usage_count - 1];
+                    else if (has_min)
+                        usage = usage_min + k;
+                    TpmField f = { bits[report_id] + k * report_size, report_size, logical_max };
+                    UInt32 full = (page << 16) | usage;
+                    UInt8 id = static_cast<UInt8>(report_id);
+                    if (tag == 8 && app == 0x00010002) {
+                        if (full == 0x00090001) { out->mouse_button = f; out->mouse_id = id; }
+                        if (full == 0x00010030) { out->mouse_x = f; out->mouse_id = id; }
+                        if (full == 0x00010031) { out->mouse_y = f; out->mouse_id = id; }
+                    } else if (tag == 8 && app == 0x000D0005) {
+                        if (full == 0x00090001) { out->pad_button = f; out->pad_id = id; }
+                        if (full == 0x000D0054) { out->count = f; out->pad_id = id; }
+                        if (slot >= 0) {
+                            TpmFinger* finger = &out->finger[slot];
+                            if (full == 0x000D0042) { finger->tip = f; out->pad_id = id; }
+                            if (full == 0x000D0051) finger->id = f;
+                            if (full == 0x00010030) finger->x = f;
+                            if (full == 0x00010031) finger->y = f;
+                        }
+                    } else if (tag == 11 && full == 0x000D0052) {
+                        out->mode = f;
+                        out->mode_id = id;
                     }
                 }
-                offsets[report_id] += report_size * report_count;
+                bits[report_id] += report_size * report_count;
             }
             usage_count = 0;
             has_min = false;
         }
     }
 
-    return out->x.size && out->y.size;
+    out->mode_report_bits = feature_bits[out->mode_id];
+    return true;
 }
 
 static SInt32 readField(const UInt8* data, UInt32 length, TpmField f, bool is_signed) {
@@ -126,7 +185,7 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     void stop(IOService* provider) override;
 
  protected:
-    IOItemCount buttonCount() override { return 1; }
+    IOItemCount buttonCount() override { return 2; }
     IOFixed resolution() override { return 400 << 16; }
 
  private:
@@ -134,16 +193,33 @@ class VoodooI2CTouchpadMouse : public IOHIPointing {
     IOWorkLoop* loop {nullptr};
     IOTimerEventSource* timer {nullptr};
     TpmLayout layout {};
+    bool precision {false};
     UInt16 input_length {0};
     UInt16 command_register {0};
+    UInt16 data_register {0};
     UInt32 errors {0};
     UInt32 logged {0};
-    UInt32 last_buttons {0};
+    UInt32 repeats {0};
     UInt8 report[kMaxInput] {};
+    UInt8 previous[kMaxInput] {};
+
+    TpmContact contacts[kSlots] {};
+    UInt64 touch_start {0};
+    int most_fingers {0};
+    bool moved {false};
+    bool clicked {false};
+    UInt32 held {0};
+    SInt64 move_x {0}, move_y {0}, scroll_x {0}, scroll_y {0};
 
     bool setup();
     bool sendCommand(UInt8 opcode);
+    bool enablePrecisionMode();
     void poll(IOTimerEventSource* sender);
+    void handlePad(const UInt8* data, UInt32 size, UInt64 now);
+    void handleMouse(const UInt8* data, UInt32 size);
+    int activeContacts();
+    void finishTouch(UInt64 end);
+    void emit(int dx, int dy, UInt32 buttons);
     void teardown();
 };
 
@@ -158,6 +234,31 @@ bool VoodooI2CTouchpadMouse::sendCommand(UInt8 opcode) {
         opcode,
     };
     return nub->writeI2C(command, sizeof(command)) == kIOReturnSuccess;
+}
+
+// SET_REPORT(Feature, Input Mode = 3): the Windows precision touchpad switch
+bool VoodooI2CTouchpadMouse::enablePrecisionMode() {
+    UInt32 payload = (layout.mode_report_bits + 7) / 8;
+    if (!layout.mode.size || layout.mode.size > 8 || layout.mode.offset % 8 || !payload || payload > 16)
+        return false;
+
+    UInt8 packet[32] = {0};
+    UInt16 n = 0;
+    packet[n++] = command_register & 0xFF;
+    packet[n++] = command_register >> 8;
+    packet[n++] = static_cast<UInt8>(0x30 | (layout.mode_id < 15 ? layout.mode_id : 15));
+    packet[n++] = 0x03;
+    if (layout.mode_id >= 15)
+        packet[n++] = layout.mode_id;
+    packet[n++] = data_register & 0xFF;
+    packet[n++] = data_register >> 8;
+    UInt32 size = 2 + 1 + payload;
+    packet[n++] = size & 0xFF;
+    packet[n++] = size >> 8;
+    packet[n++] = layout.mode_id;
+    packet[n + layout.mode.offset / 8] = 3;
+    n += payload;
+    return nub->writeI2C(packet, n) == kIOReturnSuccess;
 }
 
 bool VoodooI2CTouchpadMouse::setup() {
@@ -187,7 +288,8 @@ bool VoodooI2CTouchpadMouse::setup() {
     UInt16 report_desc_register = le16(desc + 6);
     input_length = le16(desc + 10);
     command_register = le16(desc + 16);
-    TPM_LOG("vendor 0x%04x product 0x%04x report descriptor %u, max input %u",
+    data_register = le16(desc + 18);
+    TPM_LOG("v2 vendor 0x%04x product 0x%04x report descriptor %u, max input %u",
             le16(desc + 20), le16(desc + 22), report_desc_length, input_length);
 
     if (input_length < 5 || input_length > kMaxInput || !report_desc_length || report_desc_length > kMaxReportDesc) {
@@ -201,14 +303,17 @@ bool VoodooI2CTouchpadMouse::setup() {
     reg[0] = report_desc_register & 0xFF;
     reg[1] = report_desc_register >> 8;
     bool parsed = nub->writeReadI2C(reg, sizeof(reg), report_desc, report_desc_length) == kIOReturnSuccess &&
-                  parseMouseLayout(report_desc, report_desc_length, &layout);
+                  parseLayout(report_desc, report_desc_length, &layout);
     IOFree(report_desc, report_desc_length);
     if (!parsed) {
-        TPM_LOG("no mouse report in the report descriptor");
+        TPM_LOG("could not parse the report descriptor");
         return false;
     }
-    TPM_LOG("mouse report id %u, button @%u, x @%u/%u, y @%u/%u", layout.report_id,
-            layout.button.offset, layout.x.offset, layout.x.size, layout.y.offset, layout.y.size);
+
+    TpmFinger* f = &layout.finger[0];
+    TPM_LOG("mouse id %u; pad id %u slots %d tip @%u id @%u x @%u/%u max %d y @%u/%u max %d count @%u button @%u; mode id %u",
+            layout.mouse_id, layout.pad_id, layout.fingers, f->tip.offset, f->id.offset, f->x.offset, f->x.size,
+            f->x.max, f->y.offset, f->y.size, f->y.max, layout.count.offset, layout.pad_button.offset, layout.mode_id);
 
     if (!sendCommand(0x08)) {  // SET_POWER on
         TPM_LOG("SET_POWER failed");
@@ -221,7 +326,14 @@ bool VoodooI2CTouchpadMouse::setup() {
     }
     IOSleep(100);
     nub->readI2C(report, input_length);  // consume the reset response
-    return true;
+
+    int value[4];
+    bool force_mouse = PE_parse_boot_argn("-vtpm-mouse", &value, sizeof(value));
+    if (!force_mouse && layout.fingers && f->tip.size && f->x.size && f->y.size && f->x.max > 0 && f->y.max > 0)
+        precision = enablePrecisionMode();
+    TPM_LOG("%s mode", precision ? "precision touchpad" : "mouse");
+
+    return precision || (layout.mouse_x.size && layout.mouse_y.size);
 }
 
 bool VoodooI2CTouchpadMouse::start(IOService* provider) {
@@ -249,46 +361,220 @@ bool VoodooI2CTouchpadMouse::start(IOService* provider) {
         return false;
     }
 
-    timer->setTimeoutMS(kPollMs);
+    timer->setTimeoutMS(kIdleMs);
     registerService();
-    TPM_LOG("started, polling every %u ms", kPollMs);
+    TPM_LOG("started");
     return true;
 }
 
+void VoodooI2CTouchpadMouse::emit(int dx, int dy, UInt32 buttons) {
+    uint64_t now;
+    clock_get_uptime(&now);
+    dispatchRelativePointerEvent(dx, dy, buttons, *reinterpret_cast<AbsoluteTime*>(&now));
+}
+
+int VoodooI2CTouchpadMouse::activeContacts() {
+    int n = 0;
+    for (int i = 0; i < kSlots; i++)
+        n += contacts[i].active ? 1 : 0;
+    return n;
+}
+
+// All fingers are up: a short touch that did not move is a tap
+void VoodooI2CTouchpadMouse::finishTouch(UInt64 end) {
+    if (most_fingers && !moved && !clicked && !held && end - touch_start < kTapNs) {
+        emit(0, 0, most_fingers >= 2 ? 2 : 1);
+        emit(0, 0, 0);
+    }
+    most_fingers = 0;
+    moved = clicked = false;
+    move_x = move_y = scroll_x = scroll_y = 0;
+}
+
+void VoodooI2CTouchpadMouse::handlePad(const UInt8* data, UInt32 size, UInt64 now) {
+    int slots = layout.fingers;
+    if (slots > 1 && layout.count.size) {
+        int count = readField(data, size, layout.count, false);
+        if (count > 0 && count < slots)
+            slots = count;
+    }
+
+    SInt32 max_x = layout.finger[0].x.max;
+    SInt32 max_y = layout.finger[0].y.max;
+    SInt32 sum_x = 0, sum_y = 0;
+    bool had_fingers = activeContacts() > 0;
+
+    for (int s = 0; s < slots; s++) {
+        const TpmFinger* f = &layout.finger[s];
+        bool tip = readField(data, size, f->tip, false) != 0;
+        UInt32 id = f->id.size ? readField(data, size, f->id, false) : s;
+        SInt32 x = readField(data, size, f->x, false);
+        SInt32 y = readField(data, size, f->y, false);
+
+        TpmContact* c = nullptr;
+        TpmContact* spare = nullptr;
+        for (int i = 0; i < kSlots; i++) {
+            if (contacts[i].active && contacts[i].id == id)
+                c = &contacts[i];
+            else if (!contacts[i].active && !spare)
+                spare = &contacts[i];
+        }
+
+        if (!tip) {
+            if (c)
+                c->active = false;
+            continue;
+        }
+        if (!c) {
+            if (!spare)
+                continue;
+            *spare = { true, id, x, y, x, y, now };
+            continue;
+        }
+        // a large jump is a new touch whose lift report was missed
+        if (iabs(x - c->x) + iabs(y - c->y) > max_x / 5) {
+            c->start_x = x;
+            c->start_y = y;
+        } else {
+            sum_x += x - c->x;
+            sum_y += y - c->y;
+        }
+        if (iabs(x - c->start_x) + iabs(y - c->start_y) > max_x / 50)
+            moved = true;
+        c->x = x;
+        c->y = y;
+        c->seen = now;
+    }
+
+    int n = activeContacts();
+    if (!had_fingers && n)
+        touch_start = now;
+    if (n > most_fingers)
+        most_fingers = n;
+
+    UInt32 buttons = held;
+    bool pressed = layout.pad_button.size && readField(data, size, layout.pad_button, false);
+    if (pressed && !held) {
+        buttons = n >= 2 ? 2 : 1;
+        clicked = true;
+    } else if (!pressed) {
+        buttons = 0;
+    }
+
+    int dx = 0, dy = 0;
+    // while a button is held any finger drags; otherwise only a touch that stayed single moves
+    if (buttons || (n == 1 && most_fingers == 1)) {
+        move_x += static_cast<SInt64>(sum_x) * 1600;
+        move_y += static_cast<SInt64>(sum_y) * 1600;
+        dx = static_cast<int>(move_x / max_x);
+        dy = static_cast<int>(move_y / max_x);
+        move_x -= static_cast<SInt64>(dx) * max_x;
+        move_y -= static_cast<SInt64>(dy) * max_x;
+    } else if (n == 2) {
+        scroll_x += static_cast<SInt64>(sum_x) * 30;
+        scroll_y += static_cast<SInt64>(sum_y) * 30;
+        SInt64 step = static_cast<SInt64>(max_y) * 2;
+        short ticks_x = static_cast<short>(scroll_x / step);
+        short ticks_y = static_cast<short>(scroll_y / step);
+        scroll_x -= ticks_x * step;
+        scroll_y -= ticks_y * step;
+        if (ticks_x || ticks_y) {
+            uint64_t stamp;
+            clock_get_uptime(&stamp);
+            dispatchScrollWheelEvent(static_cast<short>(-ticks_y), static_cast<short>(-ticks_x), 0,
+                                     *reinterpret_cast<AbsoluteTime*>(&stamp));
+        }
+    }
+
+    if (dx || dy || buttons != held) {
+        held = buttons;
+        emit(dx, dy, held);
+    }
+
+    if (had_fingers && !n)
+        finishTouch(now);
+}
+
+void VoodooI2CTouchpadMouse::handleMouse(const UInt8* data, UInt32 size) {
+    SInt32 dx = readField(data, size, layout.mouse_x, true);
+    SInt32 dy = readField(data, size, layout.mouse_y, true);
+    UInt32 buttons = readField(data, size, layout.mouse_button, false) & 1;
+    if (dx || dy || buttons != held) {
+        held = buttons;
+        emit(dx, dy, held);
+    }
+}
+
 void VoodooI2CTouchpadMouse::poll(IOTimerEventSource* sender) {
-    if (nub->readI2C(report, input_length) != kIOReturnSuccess) {
-        if (++errors >= kMaxReadErrors) {
-            TPM_LOG("%u read errors in a row, polling stopped", errors);
+    uint64_t ticks, now;
+    UInt32 next = kIdleMs;
+
+    for (int i = 0; i < 4; i++) {
+        if (nub->readI2C(report, input_length) != kIOReturnSuccess) {
+            if (++errors >= kMaxReadErrors) {
+                TPM_LOG("%u read errors in a row, polling stopped", errors);
+                return;
+            }
+            sender->setTimeoutMS(500);
             return;
         }
-        sender->setTimeoutMS(500);
-        return;
-    }
-    errors = 0;
+        errors = 0;
 
-    UInt16 length = le16(report);
-    UInt32 header = layout.report_id ? 3 : 2;
-    if (length > header && length <= input_length && (!layout.report_id || report[2] == layout.report_id)) {
-        const UInt8* data = report + header;
-        UInt32 size = length - header;
-        SInt32 dx = readField(data, size, layout.x, true);
-        SInt32 dy = readField(data, size, layout.y, true);
-        UInt32 buttons = readField(data, size, layout.button, false) & 1;
+        UInt16 length = le16(report);
+        if (length < 3 || length > input_length)
+            break;
 
-        if (logged < 10) {
-            logged++;
-            TPM_LOG("report len %u dx %d dy %d button %u", length, dx, dy, buttons);
+        // Without an interrupt line an old report can be read again
+        if (!memcmp(report, previous, length)) {
+            if (precision || ++repeats > 1)
+                break;
+        } else {
+            repeats = 0;
+            memcpy(previous, report, length);
+            if (logged < 120) {
+                logged++;
+                char hex[3 * 24 + 1] = {0};
+                for (UInt16 k = 0; k < length && k < 24; k++)
+                    snprintf(hex + 3 * k, 4, "%02x ", report[k]);
+                TPM_LOG("report %s", hex);
+            }
         }
 
-        if (dx || dy || buttons != last_buttons) {
-            uint64_t now;
-            clock_get_uptime(&now);
-            dispatchRelativePointerEvent(dx, dy, buttons, *reinterpret_cast<AbsoluteTime*>(&now));
-            last_buttons = buttons;
+        clock_get_uptime(&ticks);
+        absolutetime_to_nanoseconds(ticks, &now);
+        next = kBusyMs;
+
+        if (precision && report[2] == layout.pad_id) {
+            handlePad(report + 3, length - 3, now);
+        } else if (!precision && (!layout.mouse_id || report[2] == layout.mouse_id)) {
+            UInt32 header = layout.mouse_id ? 3 : 2;
+            handleMouse(report + header, length - header);
+            break;
         }
     }
 
-    sender->setTimeoutMS(kPollMs);
+    // Drop fingers whose lift report never arrived
+    clock_get_uptime(&ticks);
+    absolutetime_to_nanoseconds(ticks, &now);
+    bool dropped = false;
+    UInt64 last_seen = 0;
+    for (int i = 0; i < kSlots; i++) {
+        if (contacts[i].active && now - contacts[i].seen > kExpireNs) {
+            contacts[i].active = false;
+            dropped = true;
+            if (contacts[i].seen > last_seen)
+                last_seen = contacts[i].seen;
+        }
+    }
+    if (dropped && !activeContacts()) {
+        if (held) {
+            held = 0;
+            emit(0, 0, 0);
+        }
+        finishTouch(last_seen);
+    }
+
+    sender->setTimeoutMS(next);
 }
 
 void VoodooI2CTouchpadMouse::teardown() {
